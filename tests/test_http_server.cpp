@@ -242,7 +242,24 @@ int main(int argc, char** argv) {
         std::printf("[PASS] GET /metrics (Prometheus + JSON sparkDash format)\n");
     }
 
-    // 8. OpenClaw stream_options.include_usage (separate final choices:[] usage chunk right before [DONE])
+    // 8. GET /streams exposes the most recently finished request without prompt contents.
+    {
+        auto r = raw_http_call(port, "GET /streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r.find("200 OK") != std::string::npos);
+        auto j = json::parse(http_body(r));
+        CHECK(j.at("streams").as_array().empty());
+        CHECK(j.has("last_stream"));
+        const auto& last = j.at("last_stream");
+        CHECK(last.at("active").as_bool() == false);
+        CHECK(last.at("prompt_tokens").as_int() > 0);
+        CHECK(last.at("generated_tokens").as_int() > 0);
+        CHECK(last.at("ttft_ms").as_double() >= 0.0);
+        CHECK(last.at("decode_tok_s").as_double() > 0.0);
+        CHECK(!last.has("prompt") && !last.has("messages"));
+        std::printf("[PASS] GET /streams (last request metrics, no prompt contents)\n");
+    }
+
+    // 9. OpenClaw stream_options.include_usage (separate final choices:[] usage chunk right before [DONE])
     {
         // include_usage: true
         const std::string body_inc =
@@ -512,6 +529,69 @@ int main(int argc, char** argv) {
         }
 
         srv2.stop();
+    }
+
+    // 10. A blocked generation is visible as an active per-stream button metric.
+    {
+        HttpServerConfig acfg;
+        acfg.host = "127.0.0.1";
+        acfg.port = 0;
+        acfg.model_id = "m";
+        acfg.serialize_generation = false;
+        std::atomic<bool> release{false};
+        std::atomic<bool> emitted{false};
+        auto blocking_gen = [&](const GenerationRequest& req,
+                                const TokenEmitFn& emit_token,
+                                GenerationStats& st) {
+            st.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+            st.prefill_ms = 5.0;
+            const auto ids = tok.encode("OK");
+            for (size_t i = 0; i < 3; ++i) {
+                ++st.completion_tokens;
+                if (!emit_token(ids[i % ids.size()])) break;
+            }
+            emitted.store(true);
+            while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            st.decode_ms = 100.0;
+            st.finish_reason = "stop";
+        };
+        HttpServer active_srv(acfg, tok, blocking_gen);
+        const int active_port = active_srv.start(&err);
+        CHECK(active_port > 0);
+        std::thread client([&]() {
+            const std::string body =
+                "{\"model\":\"m\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"block\"}]}";
+            const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                    "Content-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(body.size()) + "\r\n\r\n" + body;
+            raw_http_call(active_port, req);
+        });
+        for (int i = 0; i < 100 && !emitted.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::string active_response;
+        bool saw_active = false;
+        for (int i = 0; i < 100; ++i) {
+            active_response = raw_http_call(active_port, "GET /streams HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            if (active_response.find("\"active\":true") != std::string::npos) {
+                saw_active = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        release.store(true);
+        client.join();
+        active_srv.stop();
+        CHECK(emitted.load());
+        CHECK(saw_active);
+        auto j = json::parse(http_body(active_response));
+        CHECK(j.at("streams").as_array().size() == 1);
+        const auto& stream = j.at("streams").as_array()[0];
+        CHECK(stream.at("state").as_string() == "decode");
+        CHECK(stream.at("prompt_tokens").as_int() > 0);
+        CHECK(stream.at("generated_tokens").as_int() >= 3);
+        CHECK(stream.at("ttft_ms").as_double() >= 0.0);
+        std::printf("[PASS] GET /streams (active decode, TTFT and context)\n");
     }
 
     std::printf("ALL HTTP/SSE SERVER TESTS PASSED!\n");

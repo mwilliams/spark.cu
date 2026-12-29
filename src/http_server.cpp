@@ -26,6 +26,11 @@ int64_t now_epoch_sec() {
     return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
 }
 
+int64_t now_epoch_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
 int64_t now_steady_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -686,19 +691,118 @@ void HttpServer::stop() {
     inflight_cv_.wait(lk, [this]() { return inflight_handlers_ == 0; });
 }
 
+std::string HttpServer::begin_stream(const GenerationRequest& req) {
+    const std::string id = std::to_string(stream_seq_.fetch_add(1, std::memory_order_relaxed));
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    auto& telemetry = streams_[id];
+    telemetry = StreamTelemetry{};
+    telemetry.started = std::chrono::steady_clock::now();
+    auto& snapshot = telemetry.snapshot;
+    snapshot.id = id;
+    snapshot.request_id = req.request_id;
+    snapshot.model = req.model;
+    snapshot.active = true;
+    snapshot.streaming = req.stream;
+    snapshot.prompt_tokens = static_cast<int32_t>(req.prompt_ids.size());
+    snapshot.max_tokens = req.sampling.max_tokens;
+    snapshot.started_at_ms = now_epoch_ms();
+    return id;
+}
+
+void HttpServer::record_stream_token(const std::string& id) {
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    auto it = streams_.find(id);
+    if (it == streams_.end() || !it->second.snapshot.active) return;
+    auto& telemetry = it->second;
+    auto& snapshot = telemetry.snapshot;
+    ++snapshot.generated_tokens;
+    if (!telemetry.has_first_token) {
+        const auto now = std::chrono::steady_clock::now();
+        telemetry.has_first_token = true;
+        telemetry.first_token = now;
+        snapshot.first_token_at_ms = now_epoch_ms();
+        snapshot.ttft_ms = std::chrono::duration<double, std::milli>(now - telemetry.started).count();
+        snapshot.state = "decode";
+    }
+}
+
+void HttpServer::finish_stream(const std::string& id, const GenerationStats& stats) {
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    auto it = streams_.find(id);
+    if (it == streams_.end()) return;
+    auto& telemetry = it->second;
+    auto& snapshot = telemetry.snapshot;
+    snapshot.active = false;
+    snapshot.finished_at_ms = now_epoch_ms();
+    snapshot.finish_reason = stats.finish_reason;
+    snapshot.error = stats.error.substr(0, 160);
+    snapshot.state = snapshot.error.empty() ? "complete" : "error";
+    if (stats.prompt_tokens > 0) snapshot.prompt_tokens = stats.prompt_tokens;
+    snapshot.cached_tokens = std::max(0, stats.cached_prefix_tokens);
+    if (stats.completion_tokens > 0) snapshot.generated_tokens = stats.completion_tokens;
+    snapshot.prefill_ms = stats.prefill_ms;
+    snapshot.decode_ms = stats.decode_ms;
+    if (snapshot.generated_tokens > 0 && snapshot.decode_ms > 0.0) {
+        snapshot.decode_tok_s = snapshot.generated_tokens / (snapshot.decode_ms / 1000.0);
+    } else if (telemetry.has_first_token && snapshot.generated_tokens > 1) {
+        const double elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - telemetry.first_token).count();
+        if (elapsed > 0.001) snapshot.decode_tok_s = (snapshot.generated_tokens - 1) / elapsed;
+    }
+    last_stream_id_ = id;
+}
+
+std::vector<StreamSnapshot> HttpServer::stream_snapshots() const {
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    std::vector<StreamSnapshot> out;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& entry : streams_) {
+        const auto& telemetry = entry.second;
+        if (!telemetry.snapshot.active) continue;
+        StreamSnapshot snapshot = telemetry.snapshot;
+        if (telemetry.has_first_token && snapshot.generated_tokens > 1) {
+            const double elapsed = std::chrono::duration<double>(now - telemetry.first_token).count();
+            if (elapsed > 0.001) snapshot.decode_tok_s = (snapshot.generated_tokens - 1) / elapsed;
+        }
+        out.push_back(std::move(snapshot));
+    }
+    std::sort(out.begin(), out.end(), [](const StreamSnapshot& a, const StreamSnapshot& b) {
+        if (a.started_at_ms != b.started_at_ms) return a.started_at_ms < b.started_at_ms;
+        return a.id < b.id;
+    });
+    return out;
+}
+
+bool HttpServer::last_stream_snapshot(StreamSnapshot& out) const {
+    std::lock_guard<std::mutex> lk(streams_mutex_);
+    auto it = streams_.find(last_stream_id_);
+    if (it == streams_.end()) return false;
+    out = it->second.snapshot;
+    return true;
+}
+
 void HttpServer::dispatch_generation(const GenerationRequest& req,
                                      const TokenEmitFn& emit_token,
                                      GenerationStats& stats) {
-    if (scheduler_ != nullptr) {
-        // Concurrent non-blocking continuous batching path (NO gen_mutex_ lock!)
-        scheduler_->submit_and_stream_request(req, emit_token, stats);
-        return;
+    const std::string stream_id = begin_stream(req);
+    TokenEmitFn tracked_emit = [&](int32_t token_id) -> bool {
+        record_stream_token(stream_id);
+        return emit_token ? emit_token(token_id) : true;
+    };
+    try {
+        if (scheduler_ != nullptr) {
+            // Concurrent non-blocking continuous batching path (NO gen_mutex_ lock!)
+            scheduler_->submit_and_stream_request(req, tracked_emit, stats);
+        } else {
+            std::unique_lock<std::mutex> gen_lock(gen_mutex_, std::defer_lock);
+            if (cfg_.serialize_generation) gen_lock.lock();
+            if (generate_fn_) generate_fn_(req, tracked_emit, stats);
+        }
+    } catch (...) {
+        finish_stream(stream_id, stats);
+        throw;
     }
-    std::unique_lock<std::mutex> gen_lock(gen_mutex_, std::defer_lock);
-    if (cfg_.serialize_generation) gen_lock.lock();
-    if (generate_fn_) {
-        generate_fn_(req, emit_token, stats);
-    }
+    finish_stream(stream_id, stats);
 }
 
 bool HttpServer::dispatch_prompt_logprobs(const std::vector<int32_t>& prompt_ids,
@@ -843,6 +947,10 @@ void HttpServer::handle_client(int client_fd) {
         handle_models(client_fd);
         return;
     }
+    if (req.method == "GET" && req.path == "/streams") {
+        handle_streams(client_fd);
+        return;
+    }
     if (req.method == "GET" && req.path == "/metrics") {
         bool want_json = (req.query.find("format=json") != std::string::npos);
         auto it = req.headers.find("accept");
@@ -876,6 +984,51 @@ void HttpServer::handle_client(int client_fd) {
 // ---------------------------------------------------------------------------
 // GET /health, GET /v1/models, GET /metrics
 // ---------------------------------------------------------------------------
+
+void HttpServer::handle_streams(int fd) {
+    auto number = [](double value) {
+        if (value < 0.0) return std::string("null");
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.3f", value);
+        return std::string(buf);
+    };
+    auto append_stream = [&](const StreamSnapshot& snapshot) {
+        std::string out = "{";
+        out += "\"id\":" + json_quote(snapshot.id);
+        out += ",\"request_id\":" + json_quote(snapshot.request_id);
+        out += ",\"model\":" + json_quote(snapshot.model);
+        out += ",\"state\":" + json_quote(snapshot.state);
+        out += ",\"active\":" + std::string(snapshot.active ? "true" : "false");
+        out += ",\"streaming\":" + std::string(snapshot.streaming ? "true" : "false");
+        out += ",\"prompt_tokens\":" + std::to_string(snapshot.prompt_tokens);
+        out += ",\"cached_tokens\":" + std::to_string(snapshot.cached_tokens);
+        out += ",\"generated_tokens\":" + std::to_string(snapshot.generated_tokens);
+        out += ",\"max_tokens\":" + std::to_string(snapshot.max_tokens);
+        out += ",\"ttft_ms\":" + number(snapshot.ttft_ms);
+        out += ",\"decode_tok_s\":" + number(snapshot.decode_tok_s);
+        out += ",\"prefill_ms\":" + number(snapshot.prefill_ms);
+        out += ",\"decode_ms\":" + number(snapshot.decode_ms);
+        out += ",\"started_at_ms\":" + std::to_string(snapshot.started_at_ms);
+        out += ",\"first_token_at_ms\":" + std::to_string(snapshot.first_token_at_ms);
+        out += ",\"finished_at_ms\":" + std::to_string(snapshot.finished_at_ms);
+        out += ",\"finish_reason\":" + json_quote(snapshot.finish_reason);
+        out += ",\"error\":" + json_quote(snapshot.error);
+        out += "}";
+        return out;
+    };
+
+    std::string body = "{\"streams\":[";
+    const auto active = stream_snapshots();
+    for (size_t i = 0; i < active.size(); ++i) {
+        if (i) body += ",";
+        body += append_stream(active[i]);
+    }
+    body += "],\"last_stream\":";
+    StreamSnapshot last;
+    body += last_stream_snapshot(last) ? append_stream(last) : "null";
+    body += "}";
+    send_http_response(fd, 200, "OK", "application/json", body);
+}
 
 void HttpServer::handle_health(int fd) {
     std::string body = "{\"status\":\"ok\",\"ready\":true,\"model\":" + json_quote(cfg_.model_id) + "}";

@@ -3,9 +3,12 @@
 #include "tekken.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -141,6 +144,30 @@ struct MetricsSnapshot {
     int64_t prefix_cache_entries = 0;
 };
 
+// Public, prompt-free telemetry for one HTTP generation request. Negative
+// durations/rates mean that the engine has not measured them yet.
+struct StreamSnapshot {
+    std::string id;
+    std::string request_id;
+    std::string model;
+    std::string state = "prefill";
+    std::string finish_reason;
+    std::string error;
+    bool active = false;
+    bool streaming = false;
+    int32_t prompt_tokens = 0;
+    int32_t cached_tokens = 0;
+    int32_t generated_tokens = 0;
+    int32_t max_tokens = 0;
+    double ttft_ms = -1.0;
+    double decode_tok_s = -1.0;
+    double prefill_ms = -1.0;
+    double decode_ms = -1.0;
+    int64_t started_at_ms = 0;
+    int64_t first_token_at_ms = 0;
+    int64_t finished_at_ms = 0;
+};
+
 // Zero-dependency POSIX HTTP/1.1 + SSE server for OpenAI & Anthropic APIs.
 class HttpServer {
 public:
@@ -203,6 +230,25 @@ private:
                                   PromptLogprobsResult& out);
 
     void record_metrics(const GenerationStats& st);
+
+    // Per-request telemetry is intentionally separate from aggregate metrics:
+    // it never retains prompt text or message contents.
+    void handle_streams(int fd);
+    std::string begin_stream(const GenerationRequest& req);
+    void record_stream_token(const std::string& id);
+    void finish_stream(const std::string& id, const GenerationStats& stats);
+    std::vector<StreamSnapshot> stream_snapshots() const;
+    bool last_stream_snapshot(StreamSnapshot& out) const;
+    struct StreamTelemetry {
+        StreamSnapshot snapshot;
+        std::chrono::steady_clock::time_point started;
+        std::chrono::steady_clock::time_point first_token;
+        bool has_first_token = false;
+    };
+    std::map<std::string, StreamTelemetry> streams_;
+    mutable std::mutex streams_mutex_;
+    std::string last_stream_id_;
+    std::atomic<uint64_t> stream_seq_{1};
 
     HttpServerConfig cfg_;
     const TekkenTokenizer& tokenizer_;

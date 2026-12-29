@@ -78,6 +78,14 @@ hf download andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap \
 
 Out of the box (`.env.example`), `./scripts/launch.sh` launches **`v11-crown`** with **DFlash2 (`B=16`) + 3-Tap EAGLE-3**, **1M context (`--max-seq 1048576`)**, **2M paged FP8 KV pool (`11.6 GiB`)**, **`--max-batch 8 --batch-mtp 8`**, and **FP8 Pixtral Vision** on port `8080`.
 
+### Per-request stream telemetry
+
+`GET /streams` returns the active generation requests and the most recently
+finished request. Each entry includes a stable request ID, state, prompt and
+cached token counts, generated tokens, TTFT, decode tok/s, and timing fields.
+The endpoint exposes metrics only—never prompt or message contents—and is used
+by SparkDeck's per-stream Stream Deck view.
+
 > **Important — Fine-tunes & Uncensored Checkpoints (e.g., `Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked`):**
 > `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` was distilled on the **Stock** checkpoint's hidden states. When serving a fine-tune like `Blackfrost-Derisked`, leave `DFLASH_DIR=` empty in `.env` so `spark.cu` uses **3-Tap EAGLE-3 + SAM** (`~100–115 tok/s` thinking / `130+ tok/s` direct `:fast`, plus full `11.2K tok/s` prefill and `360+ tok/s` concurrency).
 
